@@ -379,11 +379,8 @@ def test_generate_respects_carry_forward_on_gym_night(client, meals, ai_env):
         "day_type": "eat_out", "custom_name": "Chipotle", "carry_forward": True,
     })
 
+    # The AI tries to put a home-cooked meal on the pinned day; that must be ignored.
     suggestions = _mock_suggestions(meals)
-    suggestions[1] = {
-        "day_of_week": 1, "day_type": "eat_out", "meal_id": None,
-        "meal_name": "", "custom_name": "Chipotle", "notes": "",
-    }
 
     with patch("app.routers.ai._call_anthropic", return_value=suggestions):
         with ai_env:
@@ -483,6 +480,113 @@ def test_generate_creates_plan_when_no_existing_plan_id(client, meals, ai_env):
     data = r.json()
     assert data["plan_id"] is not None
     assert len(data["suggestions"]) == 7
+
+
+# ── Carry-forward days are locked ─────────────────────────────────────────────
+
+def _generate(client, plan, suggestions):
+    with patch("app.routers.ai._call_anthropic", return_value=suggestions) as mock_call:
+        with patch.dict(os.environ, {"AI_PROVIDER": "anthropic", "AI_API_KEY": "sk-test"}):
+            r = client.post("/api/ai/generate", json={
+                "week_start": plan["week_start"],
+                "existing_plan_id": plan["id"],
+            })
+    assert r.status_code == 200
+    return r, mock_call.call_args.args[0]
+
+
+def test_generate_preserves_pinned_home_cooked_day(client, meals):
+    """A day pinned with carry_forward keeps its meal even when the AI suggests another."""
+    plan = client.get("/api/plans/current").json()
+    pinned_meal = meals[0]
+    client.put(f"/api/plans/{plan['id']}/days/3", json={
+        "day_type": "home_cooked", "meal_id": pinned_meal["id"], "carry_forward": True,
+    })
+
+    suggestions = _mock_suggestions(meals)
+    other = next(m for m in meals if m["id"] != pinned_meal["id"])
+    suggestions[3]["meal_id"] = other["id"]
+    suggestions[3]["meal_name"] = other["name"]
+
+    r, _ = _generate(client, plan, suggestions)
+
+    day = next(d for d in client.get(f"/api/plans/{plan['id']}").json()["days"] if d["day_of_week"] == 3)
+    assert day["meal_id"] == pinned_meal["id"]
+    assert day["carry_forward"] is True
+    assert not day["notes"]  # AI note for a locked day is discarded too
+
+    resp_day = next(s for s in r.json()["suggestions"] if s["day_of_week"] == 3)
+    assert resp_day["meal_id"] == pinned_meal["id"]
+    assert len(r.json()["suggestions"]) == 7
+
+
+def test_generate_preserves_day_carried_from_previous_week(client, meals):
+    """A day copied in from last week's pinned day survives AI generation."""
+    from datetime import timedelta
+    current = client.get("/api/plans/current").json()
+    client.put(f"/api/plans/{current['id']}/days/5", json={
+        "day_type": "eat_out", "custom_name": "Pizza night", "carry_forward": True,
+    })
+    next_week = (date.fromisoformat(current["week_start"]) + timedelta(weeks=1)).isoformat()
+    plan = client.get(f"/api/plans/week/{next_week}").json()
+    carried = next(d for d in plan["days"] if d["day_of_week"] == 5)
+    assert carried["custom_name"] == "Pizza night"
+
+    _, prompt = _generate(client, plan, _mock_suggestions(meals))
+
+    day = next(d for d in client.get(f"/api/plans/{plan['id']}").json()["days"] if d["day_of_week"] == 5)
+    assert day["day_type"] == "eat_out"
+    assert day["custom_name"] == "Pizza night"
+    assert "ALREADY DECIDED" in prompt
+    assert "Friday (day_of_week=5): eat_out — Pizza night" in prompt
+    assert "exactly 6 objects" in prompt
+
+
+def test_generate_unpinned_days_still_overwritten(client, meals):
+    """Days without carry_forward are still replaced by the AI's suggestions."""
+    plan = client.get("/api/plans/current").json()
+    client.put(f"/api/plans/{plan['id']}/days/2", json={
+        "day_type": "eat_out", "custom_name": "Tacos", "carry_forward": False,
+    })
+
+    _, prompt = _generate(client, plan, _mock_suggestions(meals))
+
+    day = next(d for d in client.get(f"/api/plans/{plan['id']}").json()["days"] if d["day_of_week"] == 2)
+    assert day["day_type"] == "home_cooked"
+    assert "Already decided nights: none" in prompt
+    assert "exactly 7 objects" in prompt
+
+
+def test_generate_new_plan_applies_carry_forward(client, meals, ai_env):
+    """When generate creates the plan itself, last week's pinned days are carried in and locked."""
+    from datetime import timedelta
+    current = client.get("/api/plans/current").json()
+    client.put(f"/api/plans/{current['id']}/days/4", json={
+        "day_type": "eat_out", "custom_name": "Sushi", "carry_forward": True,
+    })
+    next_week = (date.fromisoformat(current["week_start"]) + timedelta(weeks=1)).isoformat()
+
+    with patch("app.routers.ai._call_anthropic", return_value=_mock_suggestions(meals)):
+        with ai_env:
+            r = client.post("/api/ai/generate", json={"week_start": next_week})
+
+    assert r.status_code == 200
+    plan = client.get(f"/api/plans/{r.json()['plan_id']}").json()
+    day = next(d for d in plan["days"] if d["day_of_week"] == 4)
+    assert day["custom_name"] == "Sushi"
+    assert day["carry_forward"] is True
+
+
+def test_build_prompt_lists_locked_days():
+    from app.models import DayType, PlanDay
+    locked = [PlanDay(day_of_week=0, day_type=DayType.skip, custom_name="")]
+    prompt = _build_prompt(
+        week_start=date(2026, 3, 8), library=[], history=[], gym_days=[], eat_out_days=[],
+        locked_days=locked,
+    )
+    assert "Sunday (day_of_week=0): skip" in prompt
+    assert "NOT listed under ALREADY DECIDED" in prompt
+    assert "exactly 6 objects" in prompt
 
 
 # ── Prompt mode ───────────────────────────────────────────────────────────────
@@ -1129,3 +1233,21 @@ def test_call_openai_compatible_allow_reasoning_empty_content_still_raises():
                 assert False, "expected ValueError"
             except ValueError as exc:
                 assert "empty response" in str(exc).lower()
+
+
+def test_build_prompt_drops_locked_days_from_gym_and_eat_out_lists():
+    """A pinned gym/eat-out night shouldn't also appear as a constraint the AI must fill."""
+    from app.models import DayType, PlanDay
+    locked = [
+        PlanDay(day_of_week=1, day_type=DayType.eat_out, custom_name="Chipotle"),
+        PlanDay(day_of_week=5, day_type=DayType.eat_out, custom_name="Pizza"),
+    ]
+    prompt = _build_prompt(
+        week_start=date(2026, 3, 8), library=[], history=[], gym_days=[1, 3], eat_out_days=[5],
+        locked_days=locked,
+    )
+    constraints = prompt.split("CONSTRAINTS FOR THIS WEEK:")[1].split("ALREADY DECIDED")[0]
+    assert "Wednesday (day_of_week=3)" in constraints
+    assert "Monday" not in constraints
+    assert "Friday" not in constraints
+    assert "Monday (day_of_week=1): eat_out — Chipotle" in prompt

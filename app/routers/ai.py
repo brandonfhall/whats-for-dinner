@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
 from app.models import DayType, Meal, PlanDay, PlanStatus, ProteinInventory, WeeklyPlan
-from app.routers.plans import _build_plan_days
+from app.routers.plans import _apply_carry_forward, _build_plan_days
 from app.routers.settings import get_all_settings
 from app.schemas import AIDaySuggestion, AIGenerateRequest, AIGenerateResponse
 from app.utils import DAY_NAMES, sunday_of
@@ -165,6 +165,27 @@ def _get_current_week_context(db: Session, week_start: date) -> dict | None:
     return context if context else None
 
 
+def _get_locked_days(db: Session, plan_id: int) -> list[PlanDay]:
+    """Return the plan's carry_forward days, which AI generation must leave untouched.
+
+    The flag is set both on days the user pinned in the day editor and on days copied in
+    from the previous week, so either way it marks an assignment the user already chose.
+    """
+    return (
+        db.query(PlanDay)
+        .options(joinedload(PlanDay.meal))
+        .filter(PlanDay.plan_id == plan_id, PlanDay.carry_forward == True)  # noqa: E712
+        .order_by(PlanDay.day_of_week)
+        .all()
+    )
+
+
+def _describe_locked_day(day: PlanDay) -> str:
+    label = (day.meal.name if day.meal else day.custom_name) or ""
+    desc = f"{DAY_NAMES[day.day_of_week]} (day_of_week={day.day_of_week}): {day.day_type.value}"
+    return f"{desc} — {label}" if label else desc
+
+
 def _build_prompt(
     week_start: date,
     library: list[dict],
@@ -175,9 +196,14 @@ def _build_prompt(
     protein_inventory: list[dict] | None = None,
     custom_instructions: str = "",
     current_week_context: dict | None = None,
+    locked_days: list[PlanDay] | None = None,
 ) -> str:
-    gym_strs = [f"{DAY_NAMES[d]} (day_of_week={d})" for d in gym_days]
-    eat_out_strs = [f"{DAY_NAMES[d]} (day_of_week={d})" for d in eat_out_days]
+    locked_days = locked_days or []
+    locked_dows = {d.day_of_week for d in locked_days}
+    # Locked nights are already decided, so they're dropped from the gym/eat-out lists to
+    # avoid giving the model two conflicting instructions for the same night.
+    gym_strs = [f"{DAY_NAMES[d]} (day_of_week={d})" for d in gym_days if d not in locked_dows]
+    eat_out_strs = [f"{DAY_NAMES[d]} (day_of_week={d})" for d in eat_out_days if d not in locked_dows]
 
     if mode == "on_hand":
         mode_instruction = (
@@ -215,6 +241,22 @@ def _build_prompt(
         ' consideration for these nights entirely — do not select one even if it otherwise fits the selection'
         ' style better.'
     )
+    open_count = 7 - len(locked_dows)
+    if locked_days:
+        locked_block = "\n".join(f"  - {_describe_locked_day(d)}" for d in locked_days)
+        locked_section = (
+            "- ALREADY DECIDED (the household chose these — do NOT change them, and do NOT include them"
+            " in your response; still account for them when varying protein and cuisine):\n"
+            f"{locked_block}"
+        )
+        instr_1 = (
+            "1. Suggest a dinner for every night (Sunday through Saturday, days 0-6) that is NOT listed under"
+            " ALREADY DECIDED."
+        )
+    else:
+        locked_section = "- Already decided nights: none"
+        instr_1 = "1. Suggest a dinner for all 7 nights (Sunday through Saturday, days 0-6)."
+
     instr_9 = (
         "9. Do NOT repeat any existing day notes in your response — they are"
         " preserved automatically. Only add new information in the notes field."
@@ -230,11 +272,12 @@ RECENT HISTORY (last 8 weeks of dinners):
 CONSTRAINTS FOR THIS WEEK:
 - Gym nights (HARD REQUIREMENT — see instruction 3): {gym_strs if gym_strs else 'none'}
 - Eat-out nights (set day_type to eat_out, no meal_id needed): {eat_out_strs if eat_out_strs else 'none'}
+{locked_section}
 
 {mode_instruction}
 
 INSTRUCTIONS:
-1. Suggest a dinner for all 7 nights (Sunday through Saturday, days 0-6).
+{instr_1}
 {instr_2}
 {instr_3}
 4. For all other nights, pick from the meal library applying the selection style above.
@@ -244,7 +287,7 @@ INSTRUCTIONS:
 8. If a meal has has_leftovers=true, you may note that in the next day's notes.
 {instr_9}
 
-Respond with ONLY a valid JSON array (no markdown, no explanation) with exactly 7 objects in this format:
+Respond with ONLY a valid JSON array (no markdown, no explanation) with exactly {open_count} objects in this format:
 [
   {{
     "day_of_week": 0,
@@ -374,10 +417,14 @@ def _apply_suggestions(
     suggestions: list[dict],
     db: Session,
     meal_ids: set[int],
+    locked_dows: set[int] = frozenset(),
 ) -> list[AIDaySuggestion]:
     result = []
     for s in suggestions:
         dow = int(s.get("day_of_week", 0))
+        if dow in locked_dows:
+            logger.info("AI suggestion for carry-forward day ignored | day=%s", dow)
+            continue
         day_type_raw = s.get("day_type", "skip")
         try:
             day_type = DayType(day_type_raw)
@@ -506,6 +553,7 @@ def _resolve_plan(payload: AIGenerateRequest, week_start: date, settings: dict, 
     db.add(plan)
     db.flush()
     days = _build_plan_days(plan.id, settings["gym_days"], settings["eat_out_days"])
+    _apply_carry_forward(days, week_start, db)
     db.add_all(days)
     db.flush()
     return plan
@@ -526,6 +574,19 @@ def generate_plan(payload: AIGenerateRequest, db: Session = Depends(get_db)):
             detail="Add some meals to your library before generating a plan.",
         )
 
+    configured, reason = _check_configured(provider, key, base_url)
+    if not configured:
+        if reason is None:
+            raise HTTPException(status_code=503, detail="AI is disabled (AI_PROVIDER=none).")
+        raise HTTPException(status_code=503, detail=reason)
+
+    # Resolve the plan before prompting so carry-forward days can be locked. If the AI
+    # call fails below, the request ends without a commit and a newly created plan is
+    # rolled back.
+    week_start = sunday_of(payload.week_start)
+    plan = _resolve_plan(payload, week_start, settings, db)
+    locked_days = _get_locked_days(db, plan.id)
+
     history = _get_history(db, payload.week_start)
     protein_inv = _get_protein_inventory(db) if payload.mode == "on_hand" else None
     week_context = _get_current_week_context(db, payload.week_start)
@@ -535,17 +596,12 @@ def generate_plan(payload: AIGenerateRequest, db: Session = Depends(get_db)):
         protein_inventory=protein_inv,
         custom_instructions=settings.get("custom_instructions", ""),
         current_week_context=week_context,
+        locked_days=locked_days,
     )
 
-    configured, reason = _check_configured(provider, key, base_url)
-    if not configured:
-        if reason is None:
-            raise HTTPException(status_code=503, detail="AI is disabled (AI_PROVIDER=none).")
-        raise HTTPException(status_code=503, detail=reason)
-
     logger.info(
-        "AI generate | provider=%s model=%s mode=%s week=%s meals=%d",
-        provider, model, payload.mode, payload.week_start, len(library),
+        "AI generate | provider=%s model=%s mode=%s week=%s meals=%d locked_days=%d",
+        provider, model, payload.mode, payload.week_start, len(library), len(locked_days),
     )
     t0 = time.perf_counter()
     try:
@@ -563,14 +619,24 @@ def generate_plan(payload: AIGenerateRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=502, detail=f"AI provider error: {exc}") from exc
     logger.info("AI generate complete | %.1fs suggestions=%d", time.perf_counter() - t0, len(raw_suggestions))
 
-    # get or create the plan
-    week_start = sunday_of(payload.week_start)
-    plan = _resolve_plan(payload, week_start, settings, db)
-
     plan.ai_generated = True
     valid_meal_ids = {m["id"] for m in library}
-    suggestions = _apply_suggestions(plan.id, raw_suggestions, db, valid_meal_ids)
+    locked_dows = {d.day_of_week for d in locked_days}
+    suggestions = _apply_suggestions(plan.id, raw_suggestions, db, valid_meal_ids, locked_dows)
     _enforce_gym_nights(plan.id, settings["gym_days"], db, suggestions)
     db.commit()
 
+    # Report the locked days unchanged so the response still describes the whole week.
+    suggestions += [
+        AIDaySuggestion(
+            day_of_week=d.day_of_week,
+            day_type=d.day_type,
+            meal_id=d.meal_id,
+            meal_name=d.meal.name if d.meal else "",
+            custom_name=d.custom_name or "",
+            notes=d.notes or "",
+        )
+        for d in locked_days
+    ]
+    suggestions.sort(key=lambda s: s.day_of_week)
     return AIGenerateResponse(suggestions=suggestions, plan_id=plan.id)
