@@ -231,3 +231,13 @@ def test_settings_model_inputs_bound_and_saved():
         assert f'x-model="settings.{field}"' in html, f"{field} input missing from index.html"
         assert f"{field}: this.settings.{field}," in js, f"{field} missing from saveSettings() payload"
         assert f"{field}: ''" in js, f"{field} missing from the settings initializer"
+
+
+def test_regenerate_dialog_has_keep_filled_toggle():
+    """The regenerate dialog offers 'Only fill empty days', on by default, and the request sends it."""
+    html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'x-model="aiKeepFilled"' in html
+    assert "Only fill empty days" in html
+    assert "aiKeepFilled: true," in js
+    assert "keep_filled: this.aiKeepFilled" in js

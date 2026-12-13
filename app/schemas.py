@@ -104,6 +104,9 @@ class AIGenerateRequest(BaseModel):
     week_start: date
     existing_plan_id: Optional[int] = None
     mode: str = "mix"  # "mix" = favour less-used meals, "safe" = favour favourites
+    # True: keep every day that already has a meal or a name and only fill the empty ones.
+    # False: replace every day that isn't pinned (carry_forward).
+    keep_filled: bool = False
 
 
 class AIDaySuggestion(BaseModel):
