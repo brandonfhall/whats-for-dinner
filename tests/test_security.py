@@ -1,14 +1,39 @@
 """Tests for CORS, subnet restriction, and access-log middleware."""
 
 import logging
+import os
 from unittest.mock import patch
 
 
-def test_cors_wildcard_allows_any_origin(client):
-    """CORS middleware includes wildcard allow-origin header for any Origin."""
+def test_cors_off_by_default(client):
+    """With ALLOWED_ORIGINS unset, no allow-origin header is sent to other origins."""
     r = client.get("/api/ai/status", headers={"Origin": "https://example.com"})
     assert r.status_code == 200
-    assert r.headers.get("access-control-allow-origin") == "*"
+    assert "access-control-allow-origin" not in r.headers
+
+
+def test_cors_preflight_rejected_by_default(client):
+    """A cross-origin preflight for a write gets no CORS approval by default."""
+    r = client.options(
+        "/api/settings",
+        headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "PUT"},
+    )
+    assert "access-control-allow-origin" not in r.headers
+
+
+def test_cors_origins_parsing():
+    """_cors_origins handles unset, blank, wildcard and comma-separated values."""
+    from app.main import _cors_origins
+
+    with patch.dict("os.environ", {}, clear=False):
+        os.environ.pop("ALLOWED_ORIGINS", None)
+        assert _cors_origins() == []
+    with patch.dict("os.environ", {"ALLOWED_ORIGINS": "  "}):
+        assert _cors_origins() == []
+    with patch.dict("os.environ", {"ALLOWED_ORIGINS": "*"}):
+        assert _cors_origins() == ["*"]
+    with patch.dict("os.environ", {"ALLOWED_ORIGINS": "https://a.home, https://b.home,"}):
+        assert _cors_origins() == ["https://a.home", "https://b.home"]
 
 
 def test_subnet_allows_all_when_unset(client):
