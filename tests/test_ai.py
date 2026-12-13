@@ -705,7 +705,9 @@ def test_build_prompt_includes_current_week_context():
         eat_out_days=[],
         current_week_context=context,
     )
-    assert "CURRENT WEEK CONTEXT" in prompt
+    assert "HOUSEHOLD NOTES FOR THIS WEEK" in prompt
+    # Notes sit with the constraints, ahead of the selection style they override.
+    assert prompt.index("HOUSEHOLD NOTES") < prompt.index("SELECTION STYLE")
     assert "Guests visiting Thursday" in prompt
     assert "Monday: Use up leftover chicken" in prompt
 
@@ -719,7 +721,7 @@ def test_build_prompt_omits_week_context_when_none():
         eat_out_days=[],
         current_week_context=None,
     )
-    assert "CURRENT WEEK CONTEXT" not in prompt
+    assert "HOUSEHOLD NOTES" not in prompt
 
 
 def test_generate_prefixes_ai_notes(client, meals, ai_env):
@@ -1251,3 +1253,123 @@ def test_build_prompt_drops_locked_days_from_gym_and_eat_out_lists():
     assert "Monday" not in constraints
     assert "Friday" not in constraints
     assert "Monday (day_of_week=1): eat_out — Chipotle" in prompt
+
+
+# ── Prompt uses this week's actual state ──────────────────────────────────────
+
+def test_generate_week_notes_reach_prompt_without_generated_lines(client, meals):
+    """Household notes are sent; lines the app wrote itself (AI notes, gym corrections) are not."""
+    plan = client.get("/api/plans/current").json()
+    client.put(f"/api/plans/{plan['id']}/notes", json={"notes": "Guests visiting this week"})
+    client.put(f"/api/plans/{plan['id']}/days/4", json={
+        "day_type": "home_cooked",
+        "notes": "Use up the spinach\nAI - Shares ingredients with Wednesday\n"
+                 "Auto-adjusted: gym night requires an easy-to-make meal",
+    })
+
+    _, prompt = _generate(client, plan, _mock_suggestions(meals))
+
+    assert "Week notes: Guests visiting this week" in prompt
+    assert "- Thursday: Use up the spinach" in prompt
+    assert "Shares ingredients with Wednesday" not in prompt
+    assert "Auto-adjusted" not in prompt
+
+
+def test_generate_omits_notes_section_when_only_generated_notes(client, meals):
+    plan = client.get("/api/plans/current").json()
+    client.put(f"/api/plans/{plan['id']}/days/2", json={
+        "day_type": "home_cooked", "notes": "AI - leftovers from Monday",
+    })
+
+    _, prompt = _generate(client, plan, _mock_suggestions(meals))
+
+    assert "HOUSEHOLD NOTES" not in prompt
+
+
+def test_generate_uses_plan_eat_out_nights_over_settings(client, meals):
+    """Eat-out nights come from this week's plan: a night switched to eat-out is sent, and a
+    Settings eat-out night switched to home-cooked is not."""
+    client.put("/api/settings", json={"eat_out_days": [5], "gym_days": []})
+    plan = client.get("/api/plans/current").json()
+    client.put(f"/api/plans/{plan['id']}/days/5", json={"day_type": "home_cooked"})
+    client.put(f"/api/plans/{plan['id']}/days/3", json={"day_type": "eat_out", "custom_name": "Thai place"})
+
+    _, prompt = _generate(client, plan, _mock_suggestions(meals))
+
+    eat_out_line = next(line for line in prompt.splitlines() if line.startswith("- Eat-out nights"))
+    assert "Wednesday (day_of_week=3, already set to 'Thai place'" in eat_out_line
+    assert "Friday" not in eat_out_line
+
+
+def test_generate_keeps_existing_eat_out_name(client, meals):
+    """If the AI keeps a night as eat-out, the restaurant name the household chose is kept."""
+    plan = client.get("/api/plans/current").json()
+    client.put(f"/api/plans/{plan['id']}/days/3", json={"day_type": "eat_out", "custom_name": "Thai place"})
+    suggestions = _mock_suggestions(meals)
+    suggestions[3] = {"day_of_week": 3, "day_type": "eat_out", "meal_id": None,
+                      "meal_name": "", "custom_name": "Mexican", "notes": ""}
+
+    _generate(client, plan, suggestions)
+
+    day = next(d for d in client.get(f"/api/plans/{plan['id']}").json()["days"] if d["day_of_week"] == 3)
+    assert day["custom_name"] == "Thai place"
+
+
+def test_generate_gym_day_set_to_eat_out_this_week_is_not_corrected(client, meals):
+    """A gym day the household switched to eat-out is dropped from the gym list and not auto-corrected."""
+    client.put("/api/settings", json={"gym_days": [1], "eat_out_days": []})
+    plan = client.get("/api/plans/current").json()
+    client.put(f"/api/plans/{plan['id']}/days/1", json={"day_type": "eat_out", "custom_name": "Chipotle"})
+    suggestions = _mock_suggestions(meals)
+    suggestions[1] = {"day_of_week": 1, "day_type": "eat_out", "meal_id": None,
+                      "meal_name": "", "custom_name": "Chipotle", "notes": ""}
+
+    r, prompt = _generate(client, plan, suggestions)
+
+    gym_line = next(line for line in prompt.splitlines() if line.startswith("- Gym nights"))
+    assert "Monday" not in gym_line
+    monday = next(s for s in r.json()["suggestions"] if s["day_of_week"] == 1)
+    assert monday["day_type"] == "eat_out"
+    assert "Auto-adjusted" not in (monday["notes"] or "")
+
+
+def test_generate_settings_eat_out_fallback_for_missing_day_rows(client, meals):
+    """Days with no plan row fall back to Settings for eat-out nights."""
+    from app.models import PlanDay, WeeklyPlan
+    from app.routers.ai import _get_eat_out_nights
+    plan = WeeklyPlan(days=[PlanDay(day_of_week=0, day_type="home_cooked")])
+    assert _get_eat_out_nights(plan, [0, 6]) == {6: ""}
+
+
+def test_regenerate_does_not_lock_in_previous_ai_eat_out_pick(client, meals):
+    """On an AI-generated week, the last run's eat-out picks are its own output, not household
+    choices — a regenerate falls back to Settings for eat-out nights and doesn't keep the name."""
+    client.put("/api/settings", json={"eat_out_days": [5], "gym_days": []})
+    plan = client.get("/api/plans/current").json()
+    first = _mock_suggestions(meals)
+    first[6] = {"day_of_week": 6, "day_type": "eat_out", "meal_id": None,
+                "meal_name": "", "custom_name": "Pizza place", "notes": ""}
+    _generate(client, plan, first)
+
+    second = _mock_suggestions(meals)
+    second[6] = {"day_of_week": 6, "day_type": "eat_out", "meal_id": None,
+                 "meal_name": "", "custom_name": "Mexican", "notes": ""}
+    _, prompt = _generate(client, plan, second)
+
+    eat_out_line = next(line for line in prompt.splitlines() if line.startswith("- Eat-out nights"))
+    assert "Friday (day_of_week=5)" in eat_out_line
+    assert "Saturday" not in eat_out_line
+    day = next(d for d in client.get(f"/api/plans/{plan['id']}").json()["days"] if d["day_of_week"] == 6)
+    assert day["custom_name"] == "Mexican"
+
+
+def test_generate_multiline_ai_note_stays_marked_as_generated(client, meals):
+    """A multi-line AI note is collapsed so no line of it loses the 'AI - ' prefix."""
+    plan = client.get("/api/plans/current").json()
+    suggestions = _mock_suggestions(meals)
+    suggestions[2]["notes"] = "Prep tonight\nmarinate overnight"
+
+    _generate(client, plan, suggestions)
+
+    day = next(d for d in client.get(f"/api/plans/{plan['id']}").json()["days"] if d["day_of_week"] == 2)
+    assert day["notes"] == "AI - Prep tonight marinate overnight"
