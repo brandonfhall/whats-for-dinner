@@ -1237,12 +1237,20 @@
   role="dialog" aria-modal="true" aria-label="Confirm AI plan generation"
 >
   <div class="wfd-confirm-modal">
-    <h2 style="font-size:18px;font-weight:700;color:var(--ink);margin-bottom:8px;">Overwrite existing plan?</h2>
-    <p style="font-size:13px;color:var(--muted);margin-bottom:24px;">This week already has a meal plan. Generating a new AI plan will overwrite the existing meals and notes.</p>
+    <h2 style="font-size:18px;font-weight:700;color:var(--ink);margin-bottom:8px;">Regenerate this week?</h2>
+    <p style="font-size:13px;color:var(--muted);margin-bottom:12px;">This week already has a meal plan. Days marked 📌 Carry forward and your notes are always kept.</p>
+    <label class="flex items-center gap-3 cursor-pointer select-none" style="padding:4px 0 20px;">
+      <input type="checkbox" x-model="aiKeepFilled" class="w-4 h-4" style="accent-color:var(--primary);" />
+      <div>
+        <p style="font-size:13px;font-weight:700;color:var(--ink);">Only fill empty days</p>
+        <p style="font-size:11px;color:var(--muted);margin-top:1px;" x-text="aiKeepFilled ? 'Days that already have a meal or place are kept' : 'Every day without a 📌 will be replaced'"></p>
+      </div>
+    </label>
+    <p x-show="aiKeepFilled && nothingToFill()" style="font-size:12px;color:var(--muted);margin-bottom:12px;">Every day is already set, so there's nothing to fill. Turn the switch off to replace them.</p>
     <div class="flex gap-2 justify-end">
       <button @click="confirmAIOpen = false" class="wfd-btn wfd-btn-secondary">Cancel</button>
-      <button @click="confirmGenerateAI()" :disabled="aiLoading" class="wfd-btn wfd-btn-accent">
-        <span x-show="!aiLoading">Generate anyway</span>
+      <button @click="confirmGenerateAI()" :disabled="aiLoading || (aiKeepFilled && nothingToFill())" class="wfd-btn wfd-btn-accent">
+        <span x-show="!aiLoading">Generate</span>
         <span x-show="aiLoading">Generating…</span>
       </button>
     </div>

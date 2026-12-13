@@ -28,7 +28,7 @@ Household meal planning web application for two people. Single-container Docker 
 |       app/main.py         |
 |                           |
 |  Middleware:              |
-|   - CORS                 |
+|   - CORS (opt-in)        |
 |   - Security headers     |
 |   - Subnet restriction   |
 |   - Access logging       |
@@ -185,7 +185,11 @@ Household meal planning web application for two people. Single-container Docker 
    - "Mix it up" - favor less-used meals
    - "Play it safe" - favor favorites
    - "On hand" - only suggest meals with available protein/frozen stock
-   - Prompt includes full meal library, last 8 weeks of plans, gym/eat-out nights, custom instructions, and current week's plan-level notes and per-day notes (previous weeks' notes excluded)
+   - Prompt includes full meal library, last 8 weeks of plans, gym/eat-out nights, custom instructions, and the current week's plan-level and per-day notes (previous weeks' notes excluded)
+   - Eat-out nights come from the plan's own day types (Settings only fills in for days with no row); an existing eat-out `custom_name` is shown to the AI and kept if the night stays eat-out. Once a plan is `ai_generated`, its day types are mostly the previous run's output, so eat-out nights fall back to Settings and names aren't kept (pin a day to keep it across regenerates). Gym nights always come from Settings. Eat-out wins over a gym night on the same day: it is dropped from the prompt's gym list and exempt from `_enforce_gym_nights`
+   - Week and day notes appear as HOUSEHOLD NOTES next to the constraints and take priority over the selection style (not over gym nights or locked days). Lines starting with `AI - ` or `Auto-adjusted:` are app-generated and excluded; AI notes are collapsed to one line so the prefix covers all of it
+   - `carry_forward=True` days (pinned in the day editor or carried in from last week) are locked: they are listed in the prompt as "ALREADY DECIDED", the AI is asked only for the remaining nights, any suggestion it returns for a locked day is discarded, and the response reports locked days unchanged. A plan created by `/api/ai/generate` itself gets carry-forward applied first, same as one created via `/api/plans`
+   - `keep_filled` (request field, default `false`; the UI sends `true` unless the user turns off "Only fill empty days" in the regenerate dialog) also locks every day that already has a meal or a `custom_name`. If that leaves no open day, generate returns 409 without calling the AI. The dialog opens whenever the plan is AI-generated or any day is already set
    - AI-generated day notes are prefixed with "AI - " and appended to existing notes rather than overwriting
    - Gym nights are a hard requirement (MUST/EXCLUDE wording in the prompt) backed by `_enforce_gym_nights`: any gym day that isn't `home_cooked` with an `easy_to_make` meal is force-swapped to a random `easy_to_make` meal with an "Auto-adjusted" note. `carry_forward=True` days are exempt. A day is left uncorrected (with a logged warning) if the library has no `easy_to_make` meal.
 6. **Shopping List**: Read-only list comparing plan needs vs inventory (protein stock + frozen meal count)
@@ -212,6 +216,7 @@ Household meal planning web application for two people. Single-container Docker 
 - Settings stored as JSON key-value pairs
 - Migrations via PRAGMA table_info checks (no Alembic)
 - Real IP detection for Traefik (X-Real-IP, X-Forwarded-For)
+- CORS is opt-in via `ALLOWED_ORIGINS`; unset means no CORS middleware (the UI is same-origin), so browser pages on other origins can't call the unauthenticated API
 - Frozen meals use `meal_type=frozen` with `frozen_quantity` on the meal itself
 - Frozen meals have no protein selection or protein servings (they're self-contained)
 - Protein inventory is a separate global table shared across all meals

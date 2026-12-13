@@ -57,6 +57,7 @@ function app() {
     // ── AI generate confirm ──────────────────────────────────
     confirmAIOpen: false,
     pendingAIMode: null,
+    aiKeepFilled: true,
 
     // ── Day editor ──────────────────────────────────────────
     dayEditorOpen: false,
@@ -500,15 +501,24 @@ function app() {
         return;
       }
       const days = this.currentPlan.days || [];
-      const allDaysPlanned = days.length === 7 && days.every(d =>
-        d.day_type !== 'skip' || (d.custom_name && d.custom_name.trim())
-      );
-      if (this.currentPlan.ai_generated || allDaysPlanned) {
+      this.aiKeepFilled = true;  // every run starts on "only fill empty days"
+      // Ask whenever something is already set, so the keep/replace choice is always offered.
+      if (this.currentPlan.ai_generated || days.some(d => this.isDayFilled(d))) {
         this.pendingAIMode = mode;
         this.confirmAIOpen = true;
         return;
       }
       await this.runGenerateAI(mode);
+    },
+
+    // Mirrors the backend's _is_filled: a day is planned if it has a meal or a name.
+    isDayFilled(d) {
+      return Boolean((d.day_type === 'home_cooked' && d.meal_id) || (d.custom_name && d.custom_name.trim()));
+    },
+
+    nothingToFill() {
+      const days = (this.currentPlan && this.currentPlan.days) || [];
+      return days.length === 7 && days.every(d => d.carry_forward || this.isDayFilled(d));
     },
 
     async confirmGenerateAI() {
@@ -525,6 +535,7 @@ function app() {
           week_start: this.currentPlan.week_start,
           existing_plan_id: this.currentPlan.id,
           mode,
+          keep_filled: this.aiKeepFilled,
         });
         // reload the plan to get updated days with meal objects
         this.currentPlan = await this.api('GET', `/plans/${result.plan_id}`);
