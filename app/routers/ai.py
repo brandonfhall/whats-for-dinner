@@ -180,9 +180,15 @@ def _get_current_week_context(plan: WeeklyPlan) -> dict | None:
 def _get_eat_out_nights(plan: WeeklyPlan, settings_eat_out: list[int]) -> dict[int, str]:
     """Return this week's eat-out nights as {day_of_week: custom_name}.
 
-    The plan's own day types win, so a night switched to or from eating out this week is
-    respected; Settings only fills in for days the plan has no row for.
+    Before the AI has filled a plan, its day types are the household's (Settings defaults,
+    carry-forward, hand edits), so they win and a night switched to or from eating out this
+    week is respected; Settings only fills in for days the plan has no row for. Once a plan
+    is AI-generated its day types are mostly the last run's output, so Settings is used
+    instead — otherwise a regenerate would treat the AI's own eat-out picks as fixed.
+    Pinned days are handled separately as locked days either way.
     """
+    if plan.ai_generated:
+        return {dow: "" for dow in settings_eat_out}
     days_by_dow = {d.day_of_week: d for d in plan.days}
     nights: dict[int, str] = {}
     for dow in range(7):
@@ -482,6 +488,7 @@ def _apply_suggestions(
     db: Session,
     meal_ids: set[int],
     locked_dows: set[int] = frozenset(),
+    keep_eat_out_names: bool = False,
 ) -> list[AIDaySuggestion]:
     result = []
     for s in suggestions:
@@ -508,12 +515,17 @@ def _apply_suggestions(
             db.add(day)
 
         # Keep a restaurant name the household already chose if the night stays eat-out.
-        kept_name = day.custom_name if day.day_type == DayType.eat_out and day_type == DayType.eat_out else ""
+        kept_name = (
+            day.custom_name
+            if keep_eat_out_names and day.day_type == DayType.eat_out and day_type == DayType.eat_out
+            else ""
+        )
         day.day_type = day_type
         day.meal_id = int(meal_id) if meal_id and day_type == DayType.home_cooked else None
         day.custom_name = kept_name or s.get("custom_name", "") or ""
 
-        ai_notes = s.get("notes", "") or ""
+        # One line, so every line of it carries the "AI - " prefix that marks it as generated.
+        ai_notes = " ".join((s.get("notes", "") or "").split())
         if ai_notes:
             ai_notes = f"AI - {ai_notes}"
         existing_notes = day.notes.strip() if day.notes else ""
@@ -618,7 +630,9 @@ def _resolve_plan(payload: AIGenerateRequest, week_start: date, settings: dict, 
     plan = db.query(WeeklyPlan).filter(WeeklyPlan.week_start == week_start).first()
     if plan:
         return plan
-    plan = WeeklyPlan(week_start=week_start, status=PlanStatus.draft, ai_generated=True)
+    # ai_generated is set once suggestions are applied; until then the new plan's day types
+    # are household defaults, which _get_eat_out_nights relies on.
+    plan = WeeklyPlan(week_start=week_start, status=PlanStatus.draft)
     db.add(plan)
     db.flush()
     days = _build_plan_days(plan.id, settings["gym_days"], settings["eat_out_days"])
@@ -661,6 +675,7 @@ def generate_plan(payload: AIGenerateRequest, db: Session = Depends(get_db)):
     db.refresh(plan)  # load days (including any just created) for the reads below
     week_context = _get_current_week_context(plan)
     eat_out_nights = _get_eat_out_nights(plan, settings["eat_out_days"])
+    previously_ai_generated = plan.ai_generated
     prompt = _build_prompt(
         payload.week_start, library, history, settings["gym_days"], sorted(eat_out_nights),
         mode=payload.mode,
@@ -694,7 +709,10 @@ def generate_plan(payload: AIGenerateRequest, db: Session = Depends(get_db)):
     plan.ai_generated = True
     valid_meal_ids = {m["id"] for m in library}
     locked_dows = {d.day_of_week for d in locked_days}
-    suggestions = _apply_suggestions(plan.id, raw_suggestions, db, valid_meal_ids, locked_dows)
+    suggestions = _apply_suggestions(
+        plan.id, raw_suggestions, db, valid_meal_ids, locked_dows,
+        keep_eat_out_names=not previously_ai_generated,
+    )
     _enforce_gym_nights(plan.id, settings["gym_days"], db, suggestions, set(eat_out_nights))
     db.commit()
 

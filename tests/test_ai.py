@@ -1339,3 +1339,37 @@ def test_generate_settings_eat_out_fallback_for_missing_day_rows(client, meals):
     from app.routers.ai import _get_eat_out_nights
     plan = WeeklyPlan(days=[PlanDay(day_of_week=0, day_type="home_cooked")])
     assert _get_eat_out_nights(plan, [0, 6]) == {6: ""}
+
+
+def test_regenerate_does_not_lock_in_previous_ai_eat_out_pick(client, meals):
+    """On an AI-generated week, the last run's eat-out picks are its own output, not household
+    choices — a regenerate falls back to Settings for eat-out nights and doesn't keep the name."""
+    client.put("/api/settings", json={"eat_out_days": [5], "gym_days": []})
+    plan = client.get("/api/plans/current").json()
+    first = _mock_suggestions(meals)
+    first[6] = {"day_of_week": 6, "day_type": "eat_out", "meal_id": None,
+                "meal_name": "", "custom_name": "Pizza place", "notes": ""}
+    _generate(client, plan, first)
+
+    second = _mock_suggestions(meals)
+    second[6] = {"day_of_week": 6, "day_type": "eat_out", "meal_id": None,
+                 "meal_name": "", "custom_name": "Mexican", "notes": ""}
+    _, prompt = _generate(client, plan, second)
+
+    eat_out_line = next(line for line in prompt.splitlines() if line.startswith("- Eat-out nights"))
+    assert "Friday (day_of_week=5)" in eat_out_line
+    assert "Saturday" not in eat_out_line
+    day = next(d for d in client.get(f"/api/plans/{plan['id']}").json()["days"] if d["day_of_week"] == 6)
+    assert day["custom_name"] == "Mexican"
+
+
+def test_generate_multiline_ai_note_stays_marked_as_generated(client, meals):
+    """A multi-line AI note is collapsed so no line of it loses the 'AI - ' prefix."""
+    plan = client.get("/api/plans/current").json()
+    suggestions = _mock_suggestions(meals)
+    suggestions[2]["notes"] = "Prep tonight\nmarinate overnight"
+
+    _generate(client, plan, suggestions)
+
+    day = next(d for d in client.get(f"/api/plans/{plan['id']}").json()["days"] if d["day_of_week"] == 2)
+    assert day["notes"] == "AI - Prep tonight marinate overnight"
