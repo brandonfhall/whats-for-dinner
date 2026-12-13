@@ -201,19 +201,29 @@ def _get_eat_out_nights(plan: WeeklyPlan, settings_eat_out: list[int]) -> dict[i
     return nights
 
 
-def _get_locked_days(db: Session, plan_id: int) -> list[PlanDay]:
-    """Return the plan's carry_forward days, which AI generation must leave untouched.
+def _is_filled(day: PlanDay) -> bool:
+    """A day counts as already planned if it has a meal or a name (restaurant or free text)."""
+    return bool(
+        (day.day_type == DayType.home_cooked and day.meal_id)
+        or (day.custom_name and day.custom_name.strip())
+    )
 
-    The flag is set both on days the user pinned in the day editor and on days copied in
-    from the previous week, so either way it marks an assignment the user already chose.
+
+def _get_locked_days(db: Session, plan_id: int, keep_filled: bool = False) -> list[PlanDay]:
+    """Return the days AI generation must leave untouched.
+
+    carry_forward days are always locked: the flag is set both on days the user pinned in
+    the day editor and on days copied in from the previous week. With keep_filled, every
+    day that is already planned is locked too, so only the empty days get filled.
     """
-    return (
+    days = (
         db.query(PlanDay)
         .options(joinedload(PlanDay.meal))
-        .filter(PlanDay.plan_id == plan_id, PlanDay.carry_forward == True)  # noqa: E712
+        .filter(PlanDay.plan_id == plan_id)
         .order_by(PlanDay.day_of_week)
         .all()
     )
+    return [d for d in days if d.carry_forward or (keep_filled and _is_filled(d))]
 
 
 def _describe_locked_day(day: PlanDay) -> str:
@@ -668,7 +678,12 @@ def generate_plan(payload: AIGenerateRequest, db: Session = Depends(get_db)):
     # rolled back.
     week_start = sunday_of(payload.week_start)
     plan = _resolve_plan(payload, week_start, settings, db)
-    locked_days = _get_locked_days(db, plan.id)
+    locked_days = _get_locked_days(db, plan.id, payload.keep_filled)
+    if len({d.day_of_week for d in locked_days}) == 7:
+        raise HTTPException(
+            status_code=409,
+            detail="Every day is already planned. Turn off \"Only fill empty days\" to replace them.",
+        )
 
     history = _get_history(db, payload.week_start)
     protein_inv = _get_protein_inventory(db) if payload.mode == "on_hand" else None
@@ -713,7 +728,8 @@ def generate_plan(payload: AIGenerateRequest, db: Session = Depends(get_db)):
         plan.id, raw_suggestions, db, valid_meal_ids, locked_dows,
         keep_eat_out_names=not previously_ai_generated,
     )
-    _enforce_gym_nights(plan.id, settings["gym_days"], db, suggestions, set(eat_out_nights))
+    gym_days = [d for d in settings["gym_days"] if d not in locked_dows]
+    _enforce_gym_nights(plan.id, gym_days, db, suggestions, set(eat_out_nights))
     db.commit()
 
     # Report the locked days unchanged so the response still describes the whole week.

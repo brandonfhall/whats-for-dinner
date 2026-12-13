@@ -1373,3 +1373,88 @@ def test_generate_multiline_ai_note_stays_marked_as_generated(client, meals):
 
     day = next(d for d in client.get(f"/api/plans/{plan['id']}").json()["days"] if d["day_of_week"] == 2)
     assert day["notes"] == "AI - Prep tonight marinate overnight"
+
+
+# ── keep_filled: only fill empty days ─────────────────────────────────────────
+
+def _generate_keep_filled(client, plan, suggestions, keep_filled=True):
+    with patch("app.routers.ai._call_anthropic", return_value=suggestions) as mock_call:
+        with patch.dict(os.environ, {"AI_PROVIDER": "anthropic", "AI_API_KEY": "sk-test"}):
+            r = client.post("/api/ai/generate", json={
+                "week_start": plan["week_start"],
+                "existing_plan_id": plan["id"],
+                "keep_filled": keep_filled,
+            })
+    return r, (mock_call.call_args.args[0] if mock_call.called else None)
+
+
+def _day(client, plan_id, dow):
+    return next(d for d in client.get(f"/api/plans/{plan_id}").json()["days"] if d["day_of_week"] == dow)
+
+
+def test_keep_filled_defaults_to_false():
+    from app.schemas import AIGenerateRequest
+    assert AIGenerateRequest(week_start=date(2026, 3, 8)).keep_filled is False
+
+
+def test_keep_filled_keeps_planned_days_and_fills_empty_ones(client, meals):
+    client.put("/api/settings", json={"gym_days": [], "eat_out_days": []})
+    plan = client.get("/api/plans/current").json()
+    client.put(f"/api/plans/{plan['id']}/days/0", json={"day_type": "home_cooked", "meal_id": meals[0]["id"]})
+    client.put(f"/api/plans/{plan['id']}/days/3", json={"day_type": "eat_out", "custom_name": "Thai place"})
+    client.put(f"/api/plans/{plan['id']}/days/4", json={"day_type": "skip", "custom_name": "Date night"})
+    suggestions = _mock_suggestions(meals)
+    suggestions[0]["meal_id"] = meals[1]["id"]
+
+    r, prompt = _generate_keep_filled(client, plan, suggestions)
+
+    assert r.status_code == 200
+    assert _day(client, plan["id"], 0)["meal_id"] == meals[0]["id"]
+    assert _day(client, plan["id"], 3)["custom_name"] == "Thai place"
+    assert _day(client, plan["id"], 4)["custom_name"] == "Date night"
+    assert _day(client, plan["id"], 1)["day_type"] == "home_cooked"  # empty day was filled
+    assert "exactly 4 objects" in prompt
+    assert "Wednesday (day_of_week=3): eat_out — Thai place" in prompt
+
+
+def test_keep_filled_off_replaces_unpinned_days(client, meals):
+    plan = client.get("/api/plans/current").json()
+    client.put(f"/api/plans/{plan['id']}/days/0", json={"day_type": "home_cooked", "meal_id": meals[0]["id"]})
+    suggestions = _mock_suggestions(meals)
+    suggestions[0]["meal_id"] = meals[1]["id"]
+
+    r, _ = _generate_keep_filled(client, plan, suggestions, keep_filled=False)
+
+    assert r.status_code == 200
+    assert _day(client, plan["id"], 0)["meal_id"] == meals[1]["id"]
+
+
+def test_keep_filled_with_every_day_planned_returns_409_without_calling_ai(client, meals):
+    plan = client.get("/api/plans/current").json()
+    for dow in range(7):
+        client.put(f"/api/plans/{plan['id']}/days/{dow}", json={
+            "day_type": "home_cooked", "meal_id": meals[dow % len(meals)]["id"],
+        })
+
+    r, prompt = _generate_keep_filled(client, plan, _mock_suggestions(meals))
+
+    assert r.status_code == 409
+    assert "Only fill empty days" in r.json()["detail"]
+    assert prompt is None
+
+
+def test_keep_filled_gym_night_with_kept_meal_is_not_corrected(client, create_meal_factory):
+    """A kept (already planned) gym night isn't swapped by the gym backstop, even if not easy_to_make."""
+    hard = create_meal_factory(name="Beef Wellington", easy_to_make=False)
+    easy = create_meal_factory(name="Quesadillas", easy_to_make=True)
+    client.put("/api/settings", json={"gym_days": [1], "eat_out_days": []})
+    plan = client.get("/api/plans/current").json()
+    client.put(f"/api/plans/{plan['id']}/days/1", json={"day_type": "home_cooked", "meal_id": hard["id"]})
+    meals = [hard, easy]
+
+    r, _ = _generate_keep_filled(client, plan, _mock_suggestions(meals))
+
+    assert r.status_code == 200
+    monday = _day(client, plan["id"], 1)
+    assert monday["meal_id"] == hard["id"]
+    assert "Auto-adjusted" not in (monday["notes"] or "")
