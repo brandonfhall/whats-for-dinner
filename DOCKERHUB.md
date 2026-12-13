@@ -83,7 +83,7 @@ Then visit `http://your-server-ip:8000`.
 | `AI_MODEL_OPENAI_COMPATIBLE` | `gpt-4o` | Model for the `openai_compatible` provider — overrides the Settings UI value if set |
 | `APP_PORT` | `8000` | Port inside the container |
 | `APP_HOSTNAME` | `dinner.home` | Hostname for Traefik routing |
-| `ALLOWED_ORIGINS` | `*` | CORS allowed origins (comma-separated) |
+| `ALLOWED_ORIGINS` | _(none)_ | Extra origins allowed to call the API cross-origin (comma-separated, or `*`). Not needed for the built-in UI |
 | `ALLOWED_SUBNETS` | _(all)_ | Restrict access to specific CIDRs (e.g. `192.168.1.0/24`) |
 | `DEMO_MODE` | `false` | Seed ~20 sample meals and protein inventory on first startup |
 
@@ -94,7 +94,6 @@ AI is fully optional. The provider, API key, model, and (for `openai_compatible`
 ```env
 AI_PROVIDER=anthropic
 AI_API_KEY=sk-ant-...
-ALLOWED_ORIGINS=*
 ```
 
 ---

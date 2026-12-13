@@ -121,7 +121,7 @@ Go to the Library tab and start adding meals. Once you have a few, head to Week 
 | `AI_MODEL_OPENAI_COMPATIBLE` | `gpt-4o` | Model for the `openai_compatible` provider — overrides the Settings UI value if set |
 | `APP_PORT` | `8000` | Port inside the container |
 | `APP_HOSTNAME` | `dinner.home` | Hostname for Traefik routing |
-| `ALLOWED_ORIGINS` | `*` | CORS allowed origins (comma-separated) |
+| `ALLOWED_ORIGINS` | _(none)_ | Extra origins allowed to call the API cross-origin (comma-separated, or `*`). Not needed for the built-in UI |
 | `ALLOWED_SUBNETS` | _(all)_ | Restrict access to these CIDRs |
 | `DEMO_MODE` | `false` | Seed sample meals and inventory on first startup |
 

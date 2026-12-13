@@ -16,6 +16,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Build Docker Image (Smoke Test)
         run: docker build . --file Dockerfile --tag app-test:latest
