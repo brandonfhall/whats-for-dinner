@@ -28,7 +28,7 @@ Household meal planning web application for two people. Single-container Docker 
 |       app/main.py         |
 |                           |
 |  Middleware:              |
-|   - CORS                 |
+|   - CORS (opt-in)        |
 |   - Security headers     |
 |   - Subnet restriction   |
 |   - Access logging       |
@@ -216,6 +216,7 @@ Household meal planning web application for two people. Single-container Docker 
 - Settings stored as JSON key-value pairs
 - Migrations via PRAGMA table_info checks (no Alembic)
 - Real IP detection for Traefik (X-Real-IP, X-Forwarded-For)
+- CORS is opt-in via `ALLOWED_ORIGINS`; unset means no CORS middleware (the UI is same-origin), so browser pages on other origins can't call the unauthenticated API
 - Frozen meals use `meal_type=frozen` with `frozen_quantity` on the meal itself
 - Frozen meals have no protein selection or protein servings (they're self-contained)
 - Protein inventory is a separate global table shared across all meals

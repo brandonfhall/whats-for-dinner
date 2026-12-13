@@ -131,10 +131,24 @@ app.include_router(backup.router)
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
-# CORS — configured via ALLOWED_ORIGINS env var (default: wildcard)
-_origins_env = os.getenv("ALLOWED_ORIGINS", "*")
-_origins = [o.strip() for o in _origins_env.split(",")] if _origins_env != "*" else ["*"]
-app.add_middleware(CORSMiddleware, allow_origins=_origins, allow_methods=["*"], allow_headers=["*"])
+
+def _cors_origins() -> list[str]:
+    """Cross-origin allow-list from ALLOWED_ORIGINS (comma-separated, or "*").
+
+    Unset or blank means no cross-origin access: the frontend is served from the
+    same origin, so it never needs CORS, and a wildcard would let any web page a
+    household member visits call the unauthenticated API from their browser.
+    """
+    raw = os.getenv("ALLOWED_ORIGINS", "").strip()
+    if raw == "*":
+        return ["*"]
+    return [o.strip() for o in raw.split(",") if o.strip()]
+
+
+# CORS — opt-in via ALLOWED_ORIGINS; no middleware (same-origin only) when unset
+_origins = _cors_origins()
+if _origins:
+    app.add_middleware(CORSMiddleware, allow_origins=_origins, allow_methods=["*"], allow_headers=["*"])
 
 # Security headers
 app.add_middleware(SecurityHeadersMiddleware)

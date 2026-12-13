@@ -96,9 +96,12 @@ The app targets mobile-first with `sm:` (640px) and `lg:` (1024px) breakpoints. 
 | Workflow | Trigger | What it does |
 |----------|---------|--------------|
 | `test.yml` | push/PR to `main` or `develop` | Runs pytest + Docker build/asset checks |
-| `codeql.yml` | push/PR to `main` or `develop` | CodeQL security scan (Python + Actions) |
 | `docker-publish.yml` | push to `main` or `develop`, version tags, monthly schedule | Builds multi-arch image and pushes to Docker Hub |
 | `sync-develop.yml` | push to `main` | Auto-merges `main` into `develop`; resolves conflicts by favouring `main` |
+
+CodeQL runs as GitHub's default setup (no workflow file) on push/PR to the default branch and weekly; the `Default_protections` ruleset blocks a merge on error-level or high-severity alerts.
+
+Third-party actions (`docker/*`, `peter-evans/*`) are pinned to a full commit SHA with the release in a comment (`uses: owner/action@<sha> # vX.Y.Z`): `docker-publish.yml` holds the Docker Hub token, and a SHA can't be moved upstream the way a tag can. Dependabot's `docker-actions` group rewrites the SHA and the comment together on each release; GitHub's own `actions/*` stay on major tags. Pin any new third-party action the same way. Workflow values reach `run:` scripts through `env:`, never `${{ }}` inside the script, and every job declares only the token permissions it uses.
 
 ## Claude Code Hooks
 
