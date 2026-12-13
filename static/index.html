@@ -1238,7 +1238,7 @@
 >
   <div class="wfd-confirm-modal">
     <h2 style="font-size:18px;font-weight:700;color:var(--ink);margin-bottom:8px;">Overwrite existing plan?</h2>
-    <p style="font-size:13px;color:var(--muted);margin-bottom:24px;">This week already has a meal plan. Generating a new AI plan will overwrite the existing meals and notes.</p>
+    <p style="font-size:13px;color:var(--muted);margin-bottom:24px;">This week already has a meal plan. Generating a new AI plan will replace the existing meals. Days marked 📌 Carry forward are kept, and your notes are kept too.</p>
     <div class="flex gap-2 justify-end">
       <button @click="confirmAIOpen = false" class="wfd-btn wfd-btn-secondary">Cancel</button>
       <button @click="confirmGenerateAI()" :disabled="aiLoading" class="wfd-btn wfd-btn-accent">

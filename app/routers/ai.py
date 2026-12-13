@@ -146,23 +146,53 @@ def _get_protein_inventory(db: Session) -> list[dict]:
     ]
 
 
-def _get_current_week_context(db: Session, week_start: date) -> dict | None:
-    """Return the current week's plan-level and per-day notes, if any exist."""
-    plan = db.query(WeeklyPlan).options(
-        joinedload(WeeklyPlan.days)
-    ).filter(WeeklyPlan.week_start == week_start).first()
-    if not plan:
-        return None
+# Prefixes of note lines the app writes itself (AI suggestions, gym-night corrections).
+# They're stripped from the week context so a regenerate doesn't feed the model its own
+# earlier output back as if the household had written it.
+GENERATED_NOTE_PREFIXES = ("AI - ", "Auto-adjusted:")
+
+
+def _household_notes(notes: str | None) -> str:
+    """Return only the lines of a note the household wrote."""
+    lines = (notes or "").splitlines()
+    return "\n".join(
+        line for line in lines
+        if line.strip() and not line.strip().startswith(GENERATED_NOTE_PREFIXES)
+    ).strip()
+
+
+def _get_current_week_context(plan: WeeklyPlan) -> dict | None:
+    """Return the plan's household-written week notes and per-day notes, if any exist."""
     context: dict = {}
-    if plan.notes and plan.notes.strip():
-        context["week_notes"] = plan.notes.strip()
+    week_notes = _household_notes(plan.notes)
+    if week_notes:
+        context["week_notes"] = week_notes
     day_notes = []
     for day in sorted(plan.days, key=lambda d: d.day_of_week):
-        if day.notes and day.notes.strip():
-            day_notes.append({"day": DAY_NAMES[day.day_of_week], "notes": day.notes.strip()})
+        notes = _household_notes(day.notes)
+        if notes:
+            day_notes.append({"day": DAY_NAMES[day.day_of_week], "notes": notes})
     if day_notes:
         context["day_notes"] = day_notes
     return context if context else None
+
+
+def _get_eat_out_nights(plan: WeeklyPlan, settings_eat_out: list[int]) -> dict[int, str]:
+    """Return this week's eat-out nights as {day_of_week: custom_name}.
+
+    The plan's own day types win, so a night switched to or from eating out this week is
+    respected; Settings only fills in for days the plan has no row for.
+    """
+    days_by_dow = {d.day_of_week: d for d in plan.days}
+    nights: dict[int, str] = {}
+    for dow in range(7):
+        day = days_by_dow.get(dow)
+        if day is None:
+            if dow in settings_eat_out:
+                nights[dow] = ""
+        elif day.day_type == DayType.eat_out:
+            nights[dow] = (day.custom_name or "").strip()
+    return nights
 
 
 def _get_locked_days(db: Session, plan_id: int) -> list[PlanDay]:
@@ -186,6 +216,48 @@ def _describe_locked_day(day: PlanDay) -> str:
     return f"{desc} — {label}" if label else desc
 
 
+def _constraint_nights(
+    gym_days: list[int],
+    eat_out_days: list[int],
+    locked_dows: set[int],
+    eat_out_names: dict[int, str],
+) -> tuple[list[str], list[str]]:
+    """Return the prompt's gym-night and eat-out-night descriptions.
+
+    Locked nights are already decided, so they're left out of both lists to avoid giving
+    the model two conflicting instructions for one night. Eating out wins over a gym night
+    on the same day, matching how new plans are built from Settings.
+    """
+    gym_strs = [
+        f"{DAY_NAMES[d]} (day_of_week={d})" for d in gym_days
+        if d not in locked_dows and d not in eat_out_days
+    ]
+    eat_out_strs = []
+    for d in eat_out_days:
+        if d in locked_dows:
+            continue
+        name = eat_out_names.get(d, "")
+        already = f", already set to '{name}' — use that as custom_name" if name else ""
+        eat_out_strs.append(f"{DAY_NAMES[d]} (day_of_week={d}{already})")
+    return gym_strs, eat_out_strs
+
+
+def _notes_section(current_week_context: dict | None) -> str:
+    if not current_week_context:
+        return ""
+    lines = []
+    if "week_notes" in current_week_context:
+        lines.append(f"Week notes: {current_week_context['week_notes']}")
+    for dn in current_week_context.get("day_notes", []):
+        lines.append(f"- {dn['day']}: {dn['notes']}")
+    return (
+        "\nHOUSEHOLD NOTES FOR THIS WEEK (written by the household — these take priority over the"
+        " selection style below. Let them directly shape the affected nights: e.g. guests, a busy"
+        " evening, or ingredients to use up should change what you pick. They do not override the"
+        " gym-night requirement or ALREADY DECIDED nights.):\n" + "\n".join(lines) + "\n"
+    )
+
+
 def _build_prompt(
     week_start: date,
     library: list[dict],
@@ -197,13 +269,11 @@ def _build_prompt(
     custom_instructions: str = "",
     current_week_context: dict | None = None,
     locked_days: list[PlanDay] | None = None,
+    eat_out_names: dict[int, str] | None = None,
 ) -> str:
     locked_days = locked_days or []
     locked_dows = {d.day_of_week for d in locked_days}
-    # Locked nights are already decided, so they're dropped from the gym/eat-out lists to
-    # avoid giving the model two conflicting instructions for the same night.
-    gym_strs = [f"{DAY_NAMES[d]} (day_of_week={d})" for d in gym_days if d not in locked_dows]
-    eat_out_strs = [f"{DAY_NAMES[d]} (day_of_week={d})" for d in eat_out_days if d not in locked_dows]
+    gym_strs, eat_out_strs = _constraint_nights(gym_days, eat_out_days, locked_dows, eat_out_names or {})
 
     if mode == "on_hand":
         mode_instruction = (
@@ -257,6 +327,8 @@ def _build_prompt(
         locked_section = "- Already decided nights: none"
         instr_1 = "1. Suggest a dinner for all 7 nights (Sunday through Saturday, days 0-6)."
 
+    notes_section = _notes_section(current_week_context)
+
     instr_9 = (
         "9. Do NOT repeat any existing day notes in your response — they are"
         " preserved automatically. Only add new information in the notes field."
@@ -273,14 +345,14 @@ CONSTRAINTS FOR THIS WEEK:
 - Gym nights (HARD REQUIREMENT — see instruction 3): {gym_strs if gym_strs else 'none'}
 - Eat-out nights (set day_type to eat_out, no meal_id needed): {eat_out_strs if eat_out_strs else 'none'}
 {locked_section}
-
+{notes_section}
 {mode_instruction}
 
 INSTRUCTIONS:
 {instr_1}
 {instr_2}
 {instr_3}
-4. For all other nights, pick from the meal library applying the selection style above.
+4. For all other nights, pick from the meal library applying the household notes first, then the selection style.
 5. Try to vary the protein across the week — avoid scheduling the same protein on back-to-back nights when alternatives exist.
 6. Try to vary the cuisine across the week — avoid back-to-back nights with the same cuisine when alternatives exist.
 7. When two consecutive home-cooked nights share ingredients, note it in the notes field.
@@ -302,14 +374,6 @@ Respond with ONLY a valid JSON array (no markdown, no explanation) with exactly 
 """
     if protein_inventory:
         prompt += f"\nPROTEIN INVENTORY (what's currently in stock):\n{json.dumps(protein_inventory, indent=2)}\n"
-
-    if current_week_context:
-        prompt += "\nCURRENT WEEK CONTEXT (notes already set for this week):\n"
-        if "week_notes" in current_week_context:
-            prompt += f"Week notes: {current_week_context['week_notes']}\n"
-        if "day_notes" in current_week_context:
-            for dn in current_week_context["day_notes"]:
-                prompt += f"- {dn['day']}: {dn['notes']}\n"
 
     if custom_instructions and custom_instructions.strip():
         prompt += f"\nADDITIONAL USER INSTRUCTIONS:\n{custom_instructions.strip()}\n"
@@ -443,9 +507,11 @@ def _apply_suggestions(
             day = PlanDay(plan_id=plan_id, day_of_week=dow)
             db.add(day)
 
+        # Keep a restaurant name the household already chose if the night stays eat-out.
+        kept_name = day.custom_name if day.day_type == DayType.eat_out and day_type == DayType.eat_out else ""
         day.day_type = day_type
         day.meal_id = int(meal_id) if meal_id and day_type == DayType.home_cooked else None
-        day.custom_name = s.get("custom_name", "") or ""
+        day.custom_name = kept_name or s.get("custom_name", "") or ""
 
         ai_notes = s.get("notes", "") or ""
         if ai_notes:
@@ -475,6 +541,7 @@ def _enforce_gym_nights(
     gym_days: list[int],
     db: Session,
     suggestions: list[AIDaySuggestion],
+    eat_out_days: set[int] = frozenset(),
 ) -> None:
     """Backstop for gym-night compliance. The prompt tells the model this is a hard
     requirement, but nothing guarantees it listens — for any gym day that didn't land on
@@ -483,8 +550,10 @@ def _enforce_gym_nights(
 
     Days with carry_forward=True are skipped: that flag is an explicit per-day choice the
     user made in the day editor, so it's treated as an intentional override rather than
-    something this backstop should silently clobber.
+    something this backstop should silently clobber. Gym days that were already eat-out
+    nights before generation are skipped too, since eating out wins over a gym night.
     """
+    gym_days = [d for d in gym_days if d not in eat_out_days]
     if not gym_days:
         return
 
@@ -589,14 +658,17 @@ def generate_plan(payload: AIGenerateRequest, db: Session = Depends(get_db)):
 
     history = _get_history(db, payload.week_start)
     protein_inv = _get_protein_inventory(db) if payload.mode == "on_hand" else None
-    week_context = _get_current_week_context(db, payload.week_start)
+    db.refresh(plan)  # load days (including any just created) for the reads below
+    week_context = _get_current_week_context(plan)
+    eat_out_nights = _get_eat_out_nights(plan, settings["eat_out_days"])
     prompt = _build_prompt(
-        payload.week_start, library, history, settings["gym_days"], settings["eat_out_days"],
+        payload.week_start, library, history, settings["gym_days"], sorted(eat_out_nights),
         mode=payload.mode,
         protein_inventory=protein_inv,
         custom_instructions=settings.get("custom_instructions", ""),
         current_week_context=week_context,
         locked_days=locked_days,
+        eat_out_names=eat_out_nights,
     )
 
     logger.info(
@@ -623,7 +695,7 @@ def generate_plan(payload: AIGenerateRequest, db: Session = Depends(get_db)):
     valid_meal_ids = {m["id"] for m in library}
     locked_dows = {d.day_of_week for d in locked_days}
     suggestions = _apply_suggestions(plan.id, raw_suggestions, db, valid_meal_ids, locked_dows)
-    _enforce_gym_nights(plan.id, settings["gym_days"], db, suggestions)
+    _enforce_gym_nights(plan.id, settings["gym_days"], db, suggestions, set(eat_out_nights))
     db.commit()
 
     # Report the locked days unchanged so the response still describes the whole week.
