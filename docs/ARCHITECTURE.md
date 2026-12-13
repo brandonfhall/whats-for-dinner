@@ -186,6 +186,7 @@ Household meal planning web application for two people. Single-container Docker 
    - "Play it safe" - favor favorites
    - "On hand" - only suggest meals with available protein/frozen stock
    - Prompt includes full meal library, last 8 weeks of plans, gym/eat-out nights, custom instructions, and current week's plan-level notes and per-day notes (previous weeks' notes excluded)
+   - `carry_forward=True` days (pinned in the day editor or carried in from last week) are locked: they are listed in the prompt as "ALREADY DECIDED", the AI is asked only for the remaining nights, any suggestion it returns for a locked day is discarded, and the response reports locked days unchanged. A plan created by `/api/ai/generate` itself gets carry-forward applied first, same as one created via `/api/plans`
    - AI-generated day notes are prefixed with "AI - " and appended to existing notes rather than overwriting
    - Gym nights are a hard requirement (MUST/EXCLUDE wording in the prompt) backed by `_enforce_gym_nights`: any gym day that isn't `home_cooked` with an `easy_to_make` meal is force-swapped to a random `easy_to_make` meal with an "Auto-adjusted" note. `carry_forward=True` days are exempt. A day is left uncorrected (with a logged warning) if the library has no `easy_to_make` meal.
 6. **Shopping List**: Read-only list comparing plan needs vs inventory (protein stock + frozen meal count)
