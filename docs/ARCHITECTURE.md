@@ -128,7 +128,7 @@ Household meal planning web application for two people. Single-container Docker 
 | GET    | /                                 | List meals (active_only)      |
 | POST   | /                                 | Create meal                   |
 | GET    | /{meal_id}                        | Get meal by ID                |
-| PUT    | /{meal_id}                        | Update meal                   |
+| PUT    | /{meal_id}                        | Update meal (only the fields sent) |
 | DELETE | /{meal_id}                        | Soft-delete meal              |
 | PATCH  | /{meal_id}/frozen-quantity?delta=N | Adjust frozen inventory count |
 
@@ -141,7 +141,7 @@ Household meal planning web application for two people. Single-container Docker 
 | GET    | /week/{week_start}           | Get/create plan for week       |
 | POST   | /                            | Create plan                    |
 | GET    | /{plan_id}                   | Get plan with days             |
-| PUT    | /{plan_id}/days/{dow}        | Update a day in a plan         |
+| PUT    | /{plan_id}/days/{dow}        | Update a day in a plan; 404 if a home-cooked `meal_id` doesn't exist |
 | PUT    | /{plan_id}/notes             | Update plan notes              |
 | PUT    | /{plan_id}/status            | Update plan status             |
 | DELETE | /{plan_id}                   | Delete plan (cascade days)     |
@@ -190,6 +190,7 @@ Household meal planning web application for two people. Single-container Docker 
    - Week and day notes appear as HOUSEHOLD NOTES next to the constraints and take priority over the selection style (not over gym nights or locked days). Lines starting with `AI - ` or `Auto-adjusted:` are app-generated and excluded; AI notes are collapsed to one line so the prefix covers all of it
    - `carry_forward=True` days (pinned in the day editor or carried in from last week) are locked: they are listed in the prompt as "ALREADY DECIDED", the AI is asked only for the remaining nights, any suggestion it returns for a locked day is discarded, and the response reports locked days unchanged. A plan created by `/api/ai/generate` itself gets carry-forward applied first, same as one created via `/api/plans`
    - `keep_filled` (request field, default `false`; the UI sends `true` unless the user turns off "Only fill empty days" in the regenerate dialog) also locks every day that already has a meal or a `custom_name`. If that leaves no open day, generate returns 409 without calling the AI. The dialog opens whenever the plan is AI-generated or any day is already set
+   - Suggestions are validated before they're applied: entries that aren't objects, have no day in 0-6, or repeat a day are dropped, and wrongly typed fields are blanked. If none are usable, generate returns 502 and changes nothing
    - AI-generated day notes are prefixed with "AI - " and appended to existing notes rather than overwriting
    - Gym nights are a hard requirement (MUST/EXCLUDE wording in the prompt) backed by `_enforce_gym_nights`: any gym day that isn't `home_cooked` with an `easy_to_make` meal is force-swapped to a random `easy_to_make` meal with an "Auto-adjusted" note. `carry_forward=True` days are exempt. A day is left uncorrected (with a logged warning) if the library has no `easy_to_make` meal.
 6. **Shopping List**: Read-only list comparing plan needs vs inventory (protein stock + frozen meal count)
@@ -223,6 +224,7 @@ Household meal planning web application for two people. Single-container Docker 
 - Shopping list computed on-the-fly (not persisted)
 - Protein seed data auto-populated on first startup if table is empty
 - Demo mode (`DEMO_MODE=true`) seeds sample meals and protein quantities on startup if meals table is empty; follows same guard pattern as protein seeding
+- `gym_days` and `eat_out_days` accept only 0-6 (0=Sun); other values return 422
 - Non-negative quantities enforced by Pydantic `Field(ge=0)` validators in schemas (returns 422 on violation); delta endpoints (`adjust_frozen_quantity`, `adjust_protein`) additionally floor at 0 via `max(0, ...)`
 - Shared helpers in `app/utils.py`: `get_or_404()` centralises the query-then-404 pattern used across routers; `sunday_of()` and `DAY_NAMES` eliminate duplication between `plans.py` and `ai.py`
 - Automatic database backup before migrations (SQLite backup API); manual backup via `/api/backup`
