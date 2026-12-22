@@ -622,3 +622,10 @@ def test_today_home_cooked_meal_no_protein(client, meals):
     assert data["dinner"] == "Plain Pasta"
     assert "protein" not in data["detail"].lower()
     assert "home cooked" in data["detail"]
+
+
+def test_update_day_rejects_unknown_meal(client):
+    plan = client.get("/api/plans/current").json()
+    r = client.put(f"/api/plans/{plan['id']}/days/1", json={"day_type": "home_cooked", "meal_id": 9999})
+    assert r.status_code == 404
+    assert client.get(f"/api/plans/{plan['id']}").json()["days"][1]["meal_id"] is None

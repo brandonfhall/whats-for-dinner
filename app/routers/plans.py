@@ -183,6 +183,9 @@ def update_day(plan_id: int, dow: int, payload: PlanDayUpdate, db: Session = Dep
     if dow < 0 or dow > 6:
         raise HTTPException(status_code=422, detail="day_of_week must be 0-6")
     get_or_404(db, WeeklyPlan, detail="Plan not found", id=plan_id)
+    if payload.day_type == DayType.home_cooked and payload.meal_id is not None:
+        # SQLite doesn't enforce foreign keys here, so a bad id would be stored
+        get_or_404(db, Meal, detail="Meal not found", id=payload.meal_id)
 
     day = db.query(PlanDay).filter(PlanDay.plan_id == plan_id, PlanDay.day_of_week == dow).first()
     if not day:

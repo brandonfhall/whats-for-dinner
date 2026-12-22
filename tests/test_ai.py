@@ -1458,3 +1458,50 @@ def test_keep_filled_gym_night_with_kept_meal_is_not_corrected(client, create_me
     monday = _day(client, plan["id"], 1)
     assert monday["meal_id"] == hard["id"]
     assert "Auto-adjusted" not in (monday["notes"] or "")
+
+
+# ── Malformed model output ────────────────────────────────────────────────────
+
+def _generate_with(client, ai_env, suggestions, week_start="2026-12-20"):
+    with ai_env, patch("app.routers.ai._call_anthropic", return_value=suggestions) as call:
+        return client.post("/api/ai/generate", json={"week_start": week_start}), call
+
+
+@pytest.mark.parametrize("bad", [
+    "not an object",
+    {"day_type": "skip"},
+    {"day_of_week": None},
+    {"day_of_week": "Monday"},
+    {"day_of_week": 7, "day_type": "skip"},
+])
+def test_generate_drops_unusable_suggestions(client, meals, ai_env, bad):
+    good = {"day_of_week": 1, "day_type": "eat_out", "custom_name": "Thai"}
+    r, _ = _generate_with(client, ai_env, [bad, good])
+    assert r.status_code == 200
+    days = client.get(f"/api/plans/{r.json()['plan_id']}").json()["days"]
+    assert [d["day_of_week"] for d in days] == list(range(7))
+    assert days[1]["custom_name"] == "Thai"
+
+
+def test_generate_fails_cleanly_when_nothing_is_usable(client, meals, ai_env):
+    r, _ = _generate_with(client, ai_env, ["junk", {"day_of_week": 9}])
+    assert r.status_code == 502
+
+
+def test_generate_ignores_wrongly_typed_fields(client, meals, ai_env):
+    r, _ = _generate_with(client, ai_env, [
+        {"day_of_week": 1, "day_type": "home_cooked", "meal_id": "abc", "custom_name": 5, "notes": ["x"]},
+        {"day_of_week": 1, "day_type": "eat_out"},
+    ])
+    assert r.status_code == 200
+    assert [s["day_type"] for s in r.json()["suggestions"]] == ["home_cooked"]
+    assert r.json()["suggestions"][0]["meal_id"] is None
+
+
+def test_generate_midweek_excludes_this_week_from_history(client, create_meal_factory, ai_env):
+    meal = create_meal_factory("This Week Only")
+    plan = client.get("/api/plans/week/2026-12-20").json()
+    client.put(f"/api/plans/{plan['id']}/days/1", json={"day_type": "home_cooked", "meal_id": meal["id"]})
+    _, call = _generate_with(client, ai_env, [], week_start="2026-12-23")
+    history = call.call_args[0][0].split("RECENT HISTORY")[1].split("CONSTRAINTS")[0]
+    assert "This Week Only" not in history

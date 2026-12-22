@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import Optional
+from typing import Annotated, Optional
 from pydantic import BaseModel, Field
 
 from app.models import MealType, DayType, PlanStatus
@@ -125,8 +125,11 @@ class AIGenerateResponse(BaseModel):
 
 # ── Settings ──────────────────────────────────────────────────────────────────
 
+DayOfWeek = Annotated[int, Field(ge=0, le=6)]  # 0=Sun … 6=Sat
+
+
 class SettingsOut(BaseModel):
-    gym_days: list[int] = []          # 0=Mon … 6=Sun
+    gym_days: list[int] = []          # 0=Sun … 6=Sat
     eat_out_days: list[int] = []
     ai_provider: str = "anthropic"
     ai_key_configured: bool = False   # True when a key is available (env or DB)
@@ -138,8 +141,8 @@ class SettingsOut(BaseModel):
 
 
 class SettingsUpdate(BaseModel):
-    gym_days: Optional[list[int]] = None
-    eat_out_days: Optional[list[int]] = None
+    gym_days: Optional[list[DayOfWeek]] = None
+    eat_out_days: Optional[list[DayOfWeek]] = None
     ai_provider: Optional[str] = None
     ai_api_key: Optional[str] = None  # write-only; never returned in SettingsOut
     ai_base_url: Optional[str] = None
