@@ -492,6 +492,43 @@ def _call_openai_compatible(prompt: str, key: str, base_url: str, model: str) ->
     raise ValueError("Unexpected response shape")
 
 
+def _call_provider(provider: str, prompt: str, key: str, base_url: str, model: str) -> list[dict]:
+    if provider == "openai":
+        return _call_openai(prompt, key, model)
+    if provider == "openai_compatible":
+        return _call_openai_compatible(prompt, key, base_url, model)
+    return _call_anthropic(prompt, key, model)
+
+
+def _as_int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _clean_suggestions(raw: list) -> list[dict]:
+    """Drop or neutralise malformed entries in the model's response.
+
+    Providers only guarantee JSON, not this shape. Entries without a usable day are
+    dropped, as is a second entry for the same day (it would create a duplicate row).
+    """
+    cleaned: list[dict] = []
+    seen: set[int] = set()
+    for item in raw:
+        dow = _as_int(item.get("day_of_week")) if isinstance(item, dict) else None
+        if dow is None or not 0 <= dow <= 6 or dow in seen:
+            logger.warning("AI suggestion ignored — bad or repeated day | %.200r", item)
+            continue
+        seen.add(dow)
+        entry = {**item, "day_of_week": dow, "meal_id": _as_int(item.get("meal_id"))}
+        for key in ("meal_name", "custom_name", "notes"):
+            if not isinstance(entry.get(key), str):
+                entry[key] = ""
+        cleaned.append(entry)
+    return cleaned
+
+
 def _apply_suggestions(
     plan_id: int,
     suggestions: list[dict],
@@ -502,7 +539,7 @@ def _apply_suggestions(
 ) -> list[AIDaySuggestion]:
     result = []
     for s in suggestions:
-        dow = int(s.get("day_of_week", 0))
+        dow = s["day_of_week"]
         if dow in locked_dows:
             logger.info("AI suggestion for carry-forward day ignored | day=%s", dow)
             continue
@@ -513,7 +550,7 @@ def _apply_suggestions(
             day_type = DayType.skip
 
         meal_id = s.get("meal_id")
-        if meal_id and int(meal_id) not in meal_ids:
+        if meal_id and meal_id not in meal_ids:
             logger.warning("AI hallucinated meal_id=%s (%s) — ignored", meal_id, s.get("meal_name", "?"))
             meal_id = None
 
@@ -531,7 +568,7 @@ def _apply_suggestions(
             else ""
         )
         day.day_type = day_type
-        day.meal_id = int(meal_id) if meal_id and day_type == DayType.home_cooked else None
+        day.meal_id = meal_id if meal_id and day_type == DayType.home_cooked else None
         day.custom_name = kept_name or s.get("custom_name", "") or ""
 
         # One line, so every line of it carries the "AI - " prefix that marks it as generated.
@@ -552,7 +589,7 @@ def _apply_suggestions(
                 meal_id=day.meal_id,
                 meal_name=s.get("meal_name", "") or "",
                 custom_name=day.custom_name,
-                notes=day.notes,
+                notes=day.notes or "",
             )
         )
     return result
@@ -685,14 +722,14 @@ def generate_plan(payload: AIGenerateRequest, db: Session = Depends(get_db)):
             detail="Every day is already planned. Turn off \"Only fill empty days\" to replace them.",
         )
 
-    history = _get_history(db, payload.week_start)
+    history = _get_history(db, plan.week_start)
     protein_inv = _get_protein_inventory(db) if payload.mode == "on_hand" else None
     db.refresh(plan)  # load days (including any just created) for the reads below
     week_context = _get_current_week_context(plan)
     eat_out_nights = _get_eat_out_nights(plan, settings["eat_out_days"])
     previously_ai_generated = plan.ai_generated
     prompt = _build_prompt(
-        payload.week_start, library, history, settings["gym_days"], sorted(eat_out_nights),
+        plan.week_start, library, history, settings["gym_days"], sorted(eat_out_nights),
         mode=payload.mode,
         protein_inventory=protein_inv,
         custom_instructions=settings.get("custom_instructions", ""),
@@ -703,16 +740,11 @@ def generate_plan(payload: AIGenerateRequest, db: Session = Depends(get_db)):
 
     logger.info(
         "AI generate | provider=%s model=%s mode=%s week=%s meals=%d locked_days=%d",
-        provider, model, payload.mode, payload.week_start, len(library), len(locked_days),
+        provider, model, payload.mode, plan.week_start, len(library), len(locked_days),
     )
     t0 = time.perf_counter()
     try:
-        if provider == "openai":
-            raw_suggestions = _call_openai(prompt, key, model)
-        elif provider == "openai_compatible":
-            raw_suggestions = _call_openai_compatible(prompt, key, base_url, model)
-        else:
-            raw_suggestions = _call_anthropic(prompt, key, model)
+        raw_suggestions = _call_provider(provider, prompt, key, base_url, model)
     except (json.JSONDecodeError, KeyError, ValueError, TypeError) as exc:
         logger.error("AI generate failed | provider=%s error=%s", provider, exc)
         raise HTTPException(status_code=500, detail=f"AI request failed: {exc}") from exc
@@ -721,11 +753,15 @@ def generate_plan(payload: AIGenerateRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=502, detail=f"AI provider error: {exc}") from exc
     logger.info("AI generate complete | %.1fs suggestions=%d", time.perf_counter() - t0, len(raw_suggestions))
 
+    suggested = _clean_suggestions(raw_suggestions)
+    if raw_suggestions and not suggested:
+        raise HTTPException(status_code=502, detail="AI returned no usable suggestions. Try again.")
+
     plan.ai_generated = True
     valid_meal_ids = {m["id"] for m in library}
     locked_dows = {d.day_of_week for d in locked_days}
     suggestions = _apply_suggestions(
-        plan.id, raw_suggestions, db, valid_meal_ids, locked_dows,
+        plan.id, suggested, db, valid_meal_ids, locked_dows,
         keep_eat_out_names=not previously_ai_generated,
     )
     gym_days = [d for d in settings["gym_days"] if d not in locked_dows]

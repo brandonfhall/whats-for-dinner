@@ -61,12 +61,14 @@ def get_meal(meal_id: int, db: Session = Depends(get_db)):
 @router.put("/{meal_id}", response_model=MealOut)
 def update_meal(meal_id: int, payload: MealUpdate, db: Session = Depends(get_db)):
     meal = get_or_404(db, Meal, detail="Meal not found", id=meal_id)
-    for field, value in payload.model_dump(exclude_none=True).items():
+    # exclude_unset: MealUpdate inherits MealBase's defaults, so without it a partial
+    # update would blank every field the caller didn't send.
+    for field, value in payload.model_dump(exclude_unset=True, exclude_none=True).items():
         setattr(meal, field, value)
     db.commit()
     db.refresh(meal)
     logger.info("Meal updated | %r", meal.name)
-    return meal
+    return _with_usage(meal, _usage_counts(db))
 
 
 @router.delete("/{meal_id}", status_code=204)

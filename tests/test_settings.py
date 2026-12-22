@@ -181,3 +181,9 @@ def test_corrupt_settings_json_returns_defaults(client_with_db):
     r = client.get("/api/settings")
     assert r.status_code == 200
     assert r.json()["gym_days"] == []  # default, not the corrupt value
+
+
+def test_day_settings_reject_out_of_range_days(client):
+    for key in ("gym_days", "eat_out_days"):
+        assert client.put("/api/settings", json={key: [7]}).status_code == 422
+        assert client.put("/api/settings", json={key: [-1]}).status_code == 422

@@ -295,3 +295,17 @@ def test_update_meal_negative_protein_servings_rejected(client, create_meal_fact
         **MEAL_DEFAULTS, "name": "Curry", "protein_servings": -3,
     })
     assert r.status_code == 422
+
+
+def test_partial_update_keeps_unsent_fields(client, create_meal_factory):
+    meal = create_meal_factory("Tacos", notes="extra salsa", protein="Beef", has_leftovers=True)
+    r = client.put(f"/api/meals/{meal['id']}", json={"name": "Taco Night"})
+    assert r.status_code == 200
+    updated = r.json()
+    assert updated["name"] == "Taco Night"
+    assert (updated["notes"], updated["protein"], updated["has_leftovers"]) == ("extra salsa", "Beef", True)
+
+
+def test_update_can_still_clear_a_field(client, create_meal_factory):
+    meal = create_meal_factory("Tacos", notes="extra salsa")
+    assert client.put(f"/api/meals/{meal['id']}", json={"notes": ""}).json()["notes"] == ""
